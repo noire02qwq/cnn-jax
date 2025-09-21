@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+data/
+model/check.*.weights.h5
+model/*.weights.h5
