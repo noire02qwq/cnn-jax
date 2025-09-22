@@ -1,118 +1,101 @@
 import os
 os.environ.setdefault("KERAS_BACKEND", "jax")
-import json
-import math
-import random
-from typing import List, Tuple
+from pathlib import Path
+from typing import Tuple
 
-import jax.numpy as jnp
-from PIL import Image
-from keras.utils import Sequence
-
-class CaptchaSequence(Sequence):
-    """Keras Sequence 数据读取器，使用 jax.numpy 输出张量。"""
-
-    def __init__(
-        self,
-        data_dir: str,
-        batch_size: int,
-        characters: str,
-        target_size: Tuple[int, int],
-        digit_num: int,
-        shuffle: bool = True,
-        dtype: str = "float32",
-    ) -> None:
-        self.file_list: List[str] = []
-        for file_name in os.listdir(data_dir):
-            path = os.path.join(data_dir, file_name)
-            if os.path.isfile(path):
-                self.file_list.append(path)
-        if not self.file_list:
-            raise ValueError(f"No image files found in directory: {data_dir}")
-
-        self.file_list.sort()
-        self.batch_size = int(batch_size)
-        self.shuffle = shuffle
-        self.target_height = int(target_size[0])
-        self.target_width = int(target_size[1])
-        self.digit_num = int(digit_num)
-        if isinstance(dtype, str):
-            if not hasattr(jnp, dtype):
-                raise ValueError(f"Unknown dtype: {dtype}")
-            self.dtype = getattr(jnp, dtype)
-        else:
-            self.dtype = dtype
-
-        self.char2int = {char: idx for idx, char in enumerate(characters)}
-
-        self.indexes = list(range(len(self.file_list)))
-        if self.shuffle:
-            random.shuffle(self.indexes)
-
-    def __len__(self) -> int:
-        return math.ceil(len(self.file_list) / self.batch_size)
-
-    def __getitem__(self, index: int):
-        start = index * self.batch_size
-        end = min(start + self.batch_size, len(self.file_list))
-        batch_indexes = self.indexes[start:end]
-        batch_paths = [self.file_list[i] for i in batch_indexes]
-
-        images: List[jnp.ndarray] = []
-        labels: List[List[int]] = []
-        for file_path in batch_paths:
-            with Image.open(file_path) as image:
-                image = image.convert("L")
-                image = image.resize((self.target_width, self.target_height))
-                image_array = jnp.asarray(image, dtype=self.dtype)
-                image_array = image_array / jnp.array(255.0, dtype=image_array.dtype)
-                image_array = jnp.expand_dims(image_array, axis=-1)
-                images.append(image_array)
-
-            label_str = os.path.basename(file_path).split("_")[0]
-            if len(label_str) != self.digit_num:
-                raise ValueError(
-                    f"Label length mismatch for {file_path}: expected {self.digit_num}, got {len(label_str)}"
-                )
-
-            label_ints = []
-            for char in label_str:
-                if char not in self.char2int:
-                    raise KeyError(f"Character '{char}' not in characters mapping")
-                label_ints.append(self.char2int[char])
-            labels.append(label_ints)
-
-        batch_images = jnp.stack(images, axis=0)
-        batch_labels = jnp.asarray(labels, dtype=jnp.int32)
-        return batch_images, batch_labels
-
-    def on_epoch_end(self) -> None:
-        if self.shuffle:
-            random.shuffle(self.indexes)
+import tensorflow as tf
 
 
-def build_captcha_sequence_from_config(config_path: str):
-    with open(config_path, "r", encoding="utf-8") as f:
-        config = json.load(f)
+def _list_image_files(data_dir: str) -> Tuple[tf.Tensor, int]:
+    path = Path(data_dir)
+    if not path.exists():
+        raise FileNotFoundError(f"Directory not found: {data_dir}")
+    files = sorted(str(p) for p in path.iterdir() if p.is_file())
+    if not files:
+        raise ValueError(f"No image files found in directory: {data_dir}")
+    return tf.constant(files), len(files)
 
-    sequence = CaptchaSequence(
-        data_dir=config["train_data_path"],
-        batch_size=config["batch_size"],
+
+def _build_lookup_table(characters: str) -> tf.lookup.StaticHashTable:
+    keys = tf.constant(list(characters))
+    values = tf.range(len(characters), dtype=tf.int32)
+    initializer = tf.lookup.KeyValueTensorInitializer(keys, values)
+    return tf.lookup.StaticHashTable(initializer, default_value=-1)
+
+
+def _make_parser(
+    target_size: Tuple[int, int],
+    digit_num: int,
+    characters: str,
+):
+    table = _build_lookup_table(characters)
+    height, width = target_size
+
+    def _parser(path: tf.Tensor):
+        image_bytes = tf.io.read_file(path)
+        image = tf.io.decode_image(image_bytes, channels=1, expand_animations=False)
+        image = tf.image.convert_image_dtype(image, tf.float32)
+        image = tf.image.resize(image, [height, width])
+        image.set_shape([height, width, 1])
+
+        filename = tf.strings.split(path, os.sep)[-1]
+        label_str = tf.strings.split(filename, sep="_")[0]
+        chars = tf.strings.bytes_split(label_str)
+        label = table.lookup(chars)
+        label.set_shape([digit_num])
+        tf.debugging.assert_equal(
+            tf.shape(label)[0],
+            digit_num,
+            message="Label length does not match digit_num",
+        )
+        return image, label
+
+    return _parser
+
+
+def build_dataset(
+    data_dir: str,
+    characters: str,
+    digit_num: int,
+    target_size: Tuple[int, int],
+    batch_size: int,
+    shuffle: bool,
+) -> Tuple[tf.data.Dataset, int]:
+    file_tensor, total = _list_image_files(data_dir)
+    parser = _make_parser(target_size, digit_num, characters)
+
+    ds = tf.data.Dataset.from_tensor_slices(file_tensor)
+    if shuffle:
+        ds = ds.shuffle(buffer_size=total, reshuffle_each_iteration=True)
+    ds = ds.map(parser, num_parallel_calls=tf.data.AUTOTUNE)
+    ds = ds.batch(batch_size)
+    ds = ds.prefetch(tf.data.AUTOTUNE)
+    return ds, total
+
+
+def build_dataset_from_config(config: dict, *, training: bool, batch_size: int = None):
+    data_dir = config["train_data_path"] if training else config["test_data_path"]
+    batch = batch_size or config["batch_size"]
+    target_size = (int(config["resize_height"]), int(config["resize_width"]))
+    dataset, total = build_dataset(
+        data_dir=data_dir,
         characters=config["characters"],
-        target_size=(config["resize_height"], config["resize_width"]),
-        digit_num=config["digit_num"],
-        shuffle=True,
+        digit_num=int(config["digit_num"]),
+        target_size=target_size,
+        batch_size=int(batch),
+        shuffle=training,
     )
-    return sequence, config
+    return dataset, total
 
 
 if __name__ == "__main__":
-    data_sequence, cfg = build_captcha_sequence_from_config("config.json")
+    import json
 
-    # for epoch in range(cfg["epoch_num"]):
-    for epoch in range(0, 10):
-        print(f"epoch = {epoch}")
-        for batch_idx in range(len(data_sequence)):
-            batch_images, batch_labels = data_sequence[batch_idx]
-            print(f"batch_idx = {batch_idx} label = {batch_labels}")
-        data_sequence.on_epoch_end()
+    with open("config.json", "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    ds, total = build_dataset_from_config(cfg, training=True)
+    print(f"total samples: {total}")
+    for images, labels in ds.take(1):
+        print("batch images shape:", images.shape)
+        print("batch labels shape:", labels.shape)

@@ -1,6 +1,6 @@
 # CNN CAPTCHA Recognition (Keras + JAX)
 
-This project implements a LeNet-style convolutional neural network for single-digit CAPTCHA recognition. The original PyTorch examples (`torch-example-codes/`) were translated to a Keras 3 + JAX backend workflow. Data loading, training, evaluation, and companion documentation are all included.
+This project implements a LeNet-style convolutional neural network for single-digit CAPTCHA recognition. The original PyTorch examples (`torch-example-codes/`) were translated to a Keras 3 + JAX workflow. The current codebase uses `tf.data.Dataset` for data loading, a concise Keras functional model, and standalone training/testing scripts.
 
 ## Project Layout
 
@@ -8,11 +8,11 @@ This project implements a LeNet-style convolutional neural network for single-di
 .
 ├── config.json                # Global configuration for data paths, training hyperparameters, model names
 ├── data/                      # Training & testing images (not tracked here)
-├── dataset.py                 # Keras Sequence that loads CAPTCHA images using jax.numpy
-├── model.py                   # CaptchaModel definition (LeNet-like CNN with LeakyReLU activations)
-├── train.py                   # Training loop in Keras using the JAX backend
+├── dataset.py                 # tf.data pipeline that reads CAPTCHA images and produces batched tensors
+├── model.py                   # CaptchaModel subclass with Sequential conv/dense blocks
+├── train.py                   # Keras training script targeting the JAX backend
 ├── test.py                    # Evaluation script that reports exact-match accuracy
-├── model/                     # Saved model weights & checkpoints (e.g., captcha.1digit.2k.weights.h5)
+├── model/                     # Saved weights & checkpoints (e.g., captcha.1digit.weights.h5)
 ├── explain-documents/         # Side-by-side explanations of the Keras code vs. the original PyTorch code
 └── torch-example-codes/       # Archived PyTorch dataset/model/train/test examples
 ```
@@ -20,18 +20,18 @@ This project implements a LeNet-style convolutional neural network for single-di
 ## Requirements
 
 - Python 3.9+
-- [Keras 3](https://keras.io) with the JAX backend (`pip install keras jax jaxlib`)
-- Pillow, JAX NumPy, and any standard scientific Python dependencies already pulled in by the above
+- [Keras 3](https://keras.io) with the JAX backend (`pip install keras jax jaxlib tensorflow`)
+- Pillow and other standard scientific Python dependencies (already required by the above packages)
 
-Make sure the environment variable `KERAS_BACKEND=jax` is set before running the scripts (the code also sets it automatically when imported).
+The scripts set `KERAS_BACKEND=jax` automatically, but you can export it manually if preferred.
 
 ## Configuration
 
-Edit `config.json` to adjust data directories, network input sizes, batch size, learning rate, or model filenames. The defaults expect:
+Edit `config.json` to adjust data directories, network input sizes, batch size, learning rate, or model filenames. By default the project expects:
 
 - Training images under `data/train-digit/`
 - Testing images under `data/test-digit/`
-- Final weights saved to `model/captcha.1digit.2k.weights.h5`
+- Final weights saved to `model/captcha.1digit.weights.h5`
 
 ## Usage
 
@@ -41,11 +41,11 @@ Edit `config.json` to adjust data directories, network input sizes, batch size, 
 python train.py
 ```
 
-This will:
-- Load the dataset via `CaptchaSequence`
+This pipeline will:
+- Build the training dataset via `tf.data.Dataset`
 - Train for the configured number of epochs
-- Save periodic checkpoints to `model/check.epochXX.weights.h5`
-- Save the final weights to `model/captcha.1digit.2k.weights.h5`
+- Save periodic checkpoints to `model/<model_name>.epochXX.weights.h5`
+- Save the final weights to `model/<model_name>.weights.h5`
 
 ### 2. Testing
 
